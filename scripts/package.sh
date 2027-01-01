@@ -266,6 +266,39 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
+# This fork's macOS Actions build targets a separate GPT entry named macos.
+# Never fall back to Android userdata. This does not create or flash partitions.
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$OS_ARG" = macos-27 ]; then
+  ufs="$DEVICE/drivers/ShengUfs"
+  scratch=$(mktemp -d)
+  python3 - "$ufs" "$scratch" <<'PY'
+import hashlib, sys
+from pathlib import Path
+ufs, tmp = map(Path, sys.argv[1:])
+header = ufs / 'RootLayout.h'
+raw = header.read_bytes()
+if hashlib.sha256(raw).hexdigest() != 'a188e7886917d5b8e02f6e7dbab648f5b6ca798584557f1216f5abfcdde67ea9':
+    raise SystemExit('Review changed ShengUfs layout before building')
+def replace_one(source, old, new):
+    if source.count(old) != 1:
+        raise SystemExit('Unexpected storage source or fixture')
+    return source.replace(old, new)
+patched = replace_one(raw.decode(), 'static const char wanted[] = "userdata";',
+                      'static const char wanted[] = "macos";')
+header.write_text(patched)
+test = (ufs / 'tests/RootLayout.cpp').read_text()
+test = replace_one(test, 'i<8;++i)entries[56+2*i]="userdata"[i]', 'i<5;++i)entries[56+2*i]="macos"[i]')
+test = replace_one(test, '  expect([]{},true,0);', '''  expect([]{},true,0);
+  expect([]{for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];},false,0);
+  expect([]{entries[56+2*5]='X';},false,0);''')
+(tmp / 'test.cpp').write_text(test)
+PY
+  ssl=$(brew --prefix openssl@3)
+  clang++ -std=c++17 -I"$ufs/tests" -I"$ssl/include" "$scratch/test.cpp" -L"$ssl/lib" -lcrypto -o "$scratch/check-layout"
+  "$scratch/check-layout"
+  echo "Validated macos GPT selection; Android userdata excluded"
+fi
+
 # Prepare Ath12kWifi upstream Linux driver sources when Wi-Fi is enabled.
 WIFI_FETCH="$DEVICE/drivers/Ath12kWifi/tools/fetch-sources.py"
 if [ "$NO_DEPS" = 0 ] && [ -f "$WIFI_FETCH" ]; then

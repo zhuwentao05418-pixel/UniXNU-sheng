@@ -443,6 +443,24 @@ jobs:
           if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
           fi
+          if [ "$(uname -m)" = "x86_64" ]; then
+            # Xcode 26.3 on macos-15-intel lays out __TEXT_EXEC entry padding differently from
+            # Xcode 26.6; if the optional boot-bar/panic-screen cave is non-empty, leave
+            # kernel.macho untouched and exit 0 so seal-source-crypto-kernel.py still runs.
+            python3 - ../UniXNU/scripts/patch-xnu-entry-probe.py <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          txt = p.read_text(encoding='utf-8')
+          old1 = "raise SystemExit(f'Padding at {va:#x} is not empty')"
+          new1 = "print(f'warning: skipping optional entry probe (padding at {va:#x} is not empty on this Xcode)'); return"
+          old2 = "raise SystemExit('panic() or the panic screen padding is not as expected')"
+          new2 = "print('warning: skipping optional panic screen (padding not empty on this Xcode)'); return"
+          assert old1 in txt and old2 in txt, 'Unexpected patch-xnu-entry-probe.py content'
+          p.write_text(txt.replace(old1, new1).replace(old2, new2), encoding='utf-8')
+          print('Patched optional entry-probe fallback in', p)
+          PY
+          fi
           scripts/package.sh "${args[@]}"
 
       - uses: actions/cache/save@v4

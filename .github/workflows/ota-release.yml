@@ -25,10 +25,10 @@ on:
         options: ["12gb", "16gb", "8gb", "all"]
         default: "12gb"
       runner:
-        description: "GitHub macOS runner image (macos-15-intel uses fast prebuilt x86_64 toolchains)"
+        description: "GitHub macOS runner image (macos-26 has native Xcode 26.6 + arm64 bottles; macos-15-intel optional fallback)"
         type: choice
-        options: ["macos-15-intel", "macos-15", "macos-26"]
-        default: "macos-15-intel"
+        options: ["macos-26", "macos-15", "macos-15-intel"]
+        default: "macos-26"
       unixnu_ref:
         description: "Optional UniXNU core ref override (empty: pinned companion-pins.toml)"
         type: string
@@ -51,7 +51,7 @@ concurrency:
 
 jobs:
   ota-release:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -170,6 +170,18 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          # On Xcode < 26 (e.g. macos-15-intel), Apple Clang lacks -Wno-unnecessary-virtual-specifier.
+          if ! DEVELOPER_DIR="$XCODE_DEV" xcrun clang++ -x c++ -fsyntax-only -Werror -Wno-unnecessary-virtual-specifier - </dev/null 2>/dev/null; then
+            echo "::notice::Xcode clang lacks -Wno-unnecessary-virtual-specifier; stripping unsupported flag from UniXNU driver builder"
+            python3 - <<'PY'
+          from pathlib import Path
+          for p in Path("UniXNU").rglob("*.py"):
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              if "-Wno-unnecessary-virtual-specifier" in txt:
+                  p.write_text(txt.replace('"-Wno-unnecessary-virtual-specifier",', "").replace("'-Wno-unnecessary-virtual-specifier',", "").replace("-Wno-unnecessary-virtual-specifier", ""), encoding="utf-8")
+                  print("Stripped unsupported flag in:", p)
+          PY
+          fi
 
       - name: tools
         run: |

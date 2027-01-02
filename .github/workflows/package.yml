@@ -212,6 +212,18 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          # Strip Clang 21+ warning flags unrecognized by older Xcode (e.g. Xcode 16.x on macos-15-intel)
+          STRIP_FLAGS=""
+          for flag in -Wno-unnecessary-virtual-specifier -Wno-unused-but-set-global; do
+            if ! DEVELOPER_DIR="$XCODE_DEV" xcrun clang -Werror=unknown-warning-option "$flag" -x c -c - -o /dev/null </dev/null 2>/dev/null; then
+              STRIP_FLAGS="$STRIP_FLAGS x$flag"
+            fi
+          done
+          if [ -n "$STRIP_FLAGS" ]; then
+            echo "CCC_OVERRIDE_OPTIONS=#$STRIP_FLAGS" >> "$GITHUB_ENV"
+            echo "Configured CCC_OVERRIDE_OPTIONS=#$STRIP_FLAGS"
+            CCC_OVERRIDE_OPTIONS="#$STRIP_FLAGS" DEVELOPER_DIR="$XCODE_DEV" xcrun clang -Werror -Wno-unnecessary-virtual-specifier -x c -c - -o /dev/null </dev/null
+          fi
 
       - name: tools
         run: |

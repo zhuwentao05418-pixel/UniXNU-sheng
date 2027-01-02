@@ -215,15 +215,87 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            # Homebrew retired prebuilt x86_64 macOS bottles; install prebuilt conda-forge
+            # binaries + release ipsw + lightweight mtools to avoid multi-hour LLVM source builds.
+            mkdir -p "$HOME/bin" "$HOME/fast-bin"
+            curl -fsSL "https://micro.mamba.pm/api/micromamba/osx-64/latest" | tar -xj -C "$HOME" bin/micromamba
+            MAMBA="$HOME/bin/micromamba"
+
+            # Isolated LLVM/LLD 20 prefix kept OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+            "$MAMBA" create -y -p "$HOME/mamba-llvm" -c conda-forge \
+              "clang=20.1.8" "lld=20.1.8" "llvm-tools=20.1.8"
+            LLVM_PREFIX="$HOME/mamba-llvm"
+            LLD_PREFIX="$HOME/mamba-llvm"
+            mkdir -p /usr/local/opt 2>/dev/null || sudo mkdir -p /usr/local/opt
+            ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm
+            ln -sfn "$LLD_PREFIX" /usr/local/opt/lld 2>/dev/null || sudo ln -sfn "$LLD_PREFIX" /usr/local/opt/lld
+
+            # CLI build tools in a separate prefix; expose only needed binaries via fast-bin.
+            "$MAMBA" create -y -p "$HOME/mamba-tools" -c conda-forge \
+              dtc unifdef bison ninja cmake glslang zstd pkg-config
+            for bin_name in dtc fdtget fdtput unifdef bison yacc m4 ninja cmake \
+                            glslang glslangValidator zstd unzstd zstdcat pkg-config; do
+              if [ -x "$HOME/mamba-tools/bin/$bin_name" ]; then
+                ln -sf "$HOME/mamba-tools/bin/$bin_name" "$HOME/fast-bin/$bin_name"
+              fi
+            done
+            if [ ! -x "$HOME/fast-bin/glslangValidator" ] && [ -x "$HOME/fast-bin/glslang" ]; then
+              ln -sf "$HOME/fast-bin/glslang" "$HOME/fast-bin/glslangValidator"
+            fi
+            if [ ! -x "$HOME/fast-bin/pkgconf" ] && [ -x "$HOME/fast-bin/pkg-config" ]; then
+              ln -sf "$HOME/fast-bin/pkg-config" "$HOME/fast-bin/pkgconf"
+            fi
+
+            # Prebuilt ipsw (x86_64 macOS release)
+            tmp_ipsw=$(mktemp -d)
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" \
+              | tar -xz -C "$tmp_ipsw"
+            ipsw_bin=$(find "$tmp_ipsw" -name ipsw -type f | head -n 1)
+            install -m 0755 "$ipsw_bin" "$HOME/fast-bin/ipsw"
+            rm -rf "$tmp_ipsw"
+
+            # Lightweight GNU mtools (~550 KB C source, builds in ~10s)
+            tmp_mtools=$(mktemp -d)
+            curl -fsSL "https://ftpmirror.gnu.org/gnu/mtools/mtools-4.0.48.tar.gz" \
+              | tar -xz -C "$tmp_mtools"
+            (
+              cd "$tmp_mtools"/mtools-*
+              ./configure --prefix="$HOME/mtools" --without-x --disable-floppyd
+              make -j"$(sysctl -n hw.ncpu)"
+              make install
+            )
+            ln -sf "$HOME/mtools/bin/mformat" "$HOME/fast-bin/mformat"
+            ln -sf "$HOME/mtools/bin/mcopy" "$HOME/fast-bin/mcopy"
+            rm -rf "$tmp_mtools"
+
+            # Prebuilt rustup if not already installed on the runner
+            if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --default-toolchain none --no-modify-path
+            fi
+
+            # Verify preinstalled OpenSSL 3 headers; fallback to conda-forge if absent
+            if [ ! -f /usr/local/opt/openssl@3/include/openssl/evp.h ]; then
+              "$MAMBA" create -y -p "$HOME/mamba-openssl3" -c conda-forge "openssl=3.*"
+              ln -sfn "$HOME/mamba-openssl3" /usr/local/opt/openssl@3 2>/dev/null \
+                || sudo ln -sfn "$HOME/mamba-openssl3" /usr/local/opt/openssl@3
+            fi
+
+            echo "$HOME/fast-bin" >> "$GITHUB_PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$HOME/fast-bin:$PATH"
+          else
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+            {
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+          fi
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
@@ -233,6 +305,8 @@ jobs:
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          "$TOOLCHAIN_DIR/clang" --version
+          "$TOOLCHAIN_DIR/lld-link" --version
 
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then

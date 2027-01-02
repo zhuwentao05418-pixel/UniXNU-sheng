@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Boot health confirmation daemon (modeled after org.erhai.boot-healthy).
+
+Runs at startup via LaunchDaemon com.sheng.boot-healthy:
+  1. Waits until WindowServer is running and remains healthy for a stabilization window.
+  2. Mounts shengesp and checks EFI/UniXNU/boot.state:
+     - If state=pending     -> marks state=confirmed, tries=0, notifies user of successful OTA.
+     - If state=rolled_back -> records rollback notice JSON and alerts user that auto-rollback occurred.
+"""
+import datetime
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+_LIB_PATH = pathlib.Path(__file__).resolve().parent / "sheng-esp-lib.py"
+_SPEC = importlib.util.spec_from_file_location("sheng_esp_lib", str(_LIB_PATH))
+lib = importlib.util.module_from_spec(_SPEC)
+assert _SPEC and _SPEC.loader
+_SPEC.loader.exec_module(lib)
+
+
+def wait_for_desktop_healthy(delay_sec: int, skip_ws_check: bool = False) -> bool:
+    if not skip_ws_check:
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            r = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True)
+            if r.returncode == 0:
+                break
+            time.sleep(2)
+        else:
+            return False
+
+    if delay_sec > 0:
+        time.sleep(delay_sec)
+
+    if not skip_ws_check:
+        r = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True)
+        return r.returncode == 0
+    return True
+
+
+def notify_macos_user(title: str, body: str) -> None:
+    if os.environ.get("SHENG_SKIP_NOTIFY") == "1":
+        return
+    # Best-effort user notification via osascript for logged-in console user
+    try:
+        who = subprocess.run(["stat", "-f", "%Su", "/dev/console"], capture_output=True, text=True)
+        user = who.stdout.strip()
+        if user and user != "root":
+            safe_title = title.replace('"', "'")
+            safe_body = body.replace('"', "'")
+            script = f'display notification "{safe_body}" with title "{safe_title}"'
+            subprocess.run(["sudo", "-u", user, "osascript", "-e", script], check=False, timeout=10)
+    except Exception:
+        pass
+
+
+def main() -> int:
+    cfg = lib.load_device_config()
+    delay_sec = int(os.environ.get("SHENG_HEALTH_DELAY", str(cfg.get("boot_healthy_delay_sec", 25))))
+    skip_ws = os.environ.get("SHENG_SKIP_WS_CHECK") == "1"
+
+    if not wait_for_desktop_healthy(delay_sec=delay_sec, skip_ws_check=skip_ws):
+        print("sheng-boot-healthy: WindowServer did not stabilize; leaving boot.state unconfirmed", file=sys.stderr)
+        return 1
+
+    with lib.mount_esp(readonly=False) as esp:
+        st = lib.read_boot_state(esp)
+        state = st.get("state", "confirmed")
+
+        if state == "pending":
+            st["state"] = "confirmed"
+            st["tries"] = "0"
+            lib.write_boot_state(esp, st)
+            if lib.ROLLBACK_NOTICE_PATH.is_file():
+                lib.ROLLBACK_NOTICE_PATH.unlink()
+            ver = st.get("active_ver") or "latest"
+            print(f"sheng-boot-healthy: confirmed healthy boot of {ver}")
+            notify_macos_user("UniXNU-sheng 系统更新完成", f"已确认新版本 {ver} 启动正常。")
+            return 0
+
+        if state == "rolled_back":
+            lib.DB_DIR.mkdir(parents=True, exist_ok=True)
+            notice = {
+                "timestamp": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+                "failed_version": st.get("active_ver", ""),
+                "restored_version": st.get("prev_ver", ""),
+                "message": "新版本连续 2 次启动失败，UEFI 守卫已自动回退到上一稳定版本。",
+            }
+            lib.ROLLBACK_NOTICE_PATH.write_text(json.dumps(notice, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"sheng-boot-healthy: detected auto-rollback to {st.get('prev_ver') or 'Payloads.prev'}")
+            notify_macos_user(
+                "UniXNU-sheng 已自动回退",
+                f"版本 {st.get('active_ver') or 'new'} 连续启动失败，已自动恢复到上一稳定版。",
+            )
+            return 0
+
+    print("sheng-boot-healthy: boot state already confirmed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

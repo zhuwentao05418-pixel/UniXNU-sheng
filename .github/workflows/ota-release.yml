@@ -1,0 +1,380 @@
+name: ota-release
+
+# Builds an in-macOS OTA update package (sheng-ota-<ver>.tar.gz + manifest.json),
+# CLI bundle, and ShengStatus.app (arm64) for Xiaomi Pad 6S Pro (sheng), reusing
+# the preserved Data partition seed cache and prebuilt x86_64 toolchains on macos-15-intel.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "OTA version tag (empty: YYYY.MM.DD-<shortsha>)"
+        type: string
+        default: ""
+      changelog:
+        description: "Optional changelog summary shown in sheng-update and ShengStatus"
+        type: string
+        default: ""
+      publish_release:
+        description: "Publish GitHub Release (ota-<version>) for in-macOS sheng-update"
+        type: boolean
+        default: true
+      ram:
+        description: "UEFI RAM memory-map target"
+        type: choice
+        options: ["12gb", "16gb", "8gb", "all"]
+        default: "12gb"
+      runner:
+        description: "GitHub macOS runner image (macos-15-intel uses fast prebuilt x86_64 toolchains)"
+        type: choice
+        options: ["macos-15-intel", "macos-15", "macos-26"]
+        default: "macos-15-intel"
+      unixnu_ref:
+        description: "Optional UniXNU core ref override (empty: pinned companion-pins.toml)"
+        type: string
+        default: ""
+      nativemetal_ref:
+        description: "Optional NativeMetal ref override (empty: pinned companion-pins.toml)"
+        type: string
+        default: ""
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else 00000001)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ota-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ota-release:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: resolve refs and build paths
+        id: refs
+        env:
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          INPUT_NATIVEMETAL_REF: ${{ inputs.nativemetal_ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+          import re, shlex, sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          pins = {}
+          try:
+              import tomllib
+              data = tomllib.loads(text)
+              for key in ('unixnu', 'nativemetal', 'uefi'):
+                  pins[key] = data['companion'][key]['commit']
+          except ModuleNotFoundError:
+              sec = None
+              for raw in text.splitlines():
+                  line = raw.split('#', 1)[0].strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
+                  if m:
+                      sec = m.group(1)
+                      continue
+                  m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
+                  if sec and m:
+                      pins[sec] = m.group(1)
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins.get(key, '')
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          )"
+          resolve_ref() {
+            local repo="$1"
+            local override="$2"
+            local pinned="$3"
+            if [ -n "$override" ]; then
+              echo "$override"
+              return
+            fi
+            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && \
+               git ls-remote --exit-code --heads "https://github.com/$repo.git" "$REF_NAME" >/dev/null 2>&1; then
+              echo "$REF_NAME"
+            else
+              echo "$pinned"
+            fi
+          }
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF" "$PIN_UNIXNU")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
+          UEFI_REF="$PIN_UEFI"
+          SHORT_SHA=$(git -C device rev-parse --short=7 HEAD)
+          FULL_SHA=$(git -C device rev-parse HEAD)
+          OTA_VER="${INPUT_VERSION:-$(date -u +%Y.%m.%d)-${SHORT_SHA}}"
+          OS_DIR="macos-27.3-26C5035r"
+          CFG_DIR="sheng_macos"
+          {
+            echo "unixnu_ref=$UNIXNU_REF"
+            echo "nativemetal_ref=$NATIVEMETAL_REF"
+            echo "uefi_ref=$UEFI_REF"
+            echo "os_dir=$OS_DIR"
+            echo "cfg_dir=$CFG_DIR"
+            echo "work_dir=UniXNU/out/sheng/$OS_DIR/$CFG_DIR"
+            echo "ota_version=$OTA_VER"
+            echo "commit_sha=$FULL_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.refs.outputs.uefi_ref }}
+          path: uefi-sheng
+          submodules: false
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          if [ "$(uname -m)" = "x86_64" ]; then
+            mkdir -p "$HOME/bin" "$HOME/fast-bin"
+            curl -fsSL "https://micro.mamba.pm/api/micromamba/osx-64/latest" | tar -xj -C "$HOME" bin/micromamba
+            MAMBA="$HOME/bin/micromamba"
+
+            "$MAMBA" create -y -p "$HOME/mamba-llvm" -c conda-forge \
+              "clang=20.1.8" "lld=20.1.8" "llvm-tools=20.1.8"
+            LLVM_PREFIX="$HOME/mamba-llvm"
+            LLD_PREFIX="$HOME/mamba-llvm"
+            mkdir -p /usr/local/opt 2>/dev/null || sudo mkdir -p /usr/local/opt
+            ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm
+            ln -sfn "$LLD_PREFIX" /usr/local/opt/lld 2>/dev/null || sudo ln -sfn "$LLD_PREFIX" /usr/local/opt/lld
+
+            "$MAMBA" create -y -p "$HOME/mamba-tools" -c conda-forge \
+              dtc unifdef bison ninja cmake glslang zstd pkg-config
+            for bin_name in dtc fdtget fdtput unifdef bison yacc m4 ninja cmake \
+                            glslang glslangValidator zstd unzstd zstdcat pkg-config; do
+              if [ -x "$HOME/mamba-tools/bin/$bin_name" ]; then
+                ln -sf "$HOME/mamba-tools/bin/$bin_name" "$HOME/fast-bin/$bin_name"
+              fi
+            done
+            if [ ! -x "$HOME/fast-bin/glslangValidator" ] && [ -x "$HOME/fast-bin/glslang" ]; then
+              ln -sf "$HOME/fast-bin/glslang" "$HOME/fast-bin/glslangValidator"
+            fi
+            if [ ! -x "$HOME/fast-bin/pkgconf" ] && [ -x "$HOME/fast-bin/pkg-config" ]; then
+              ln -sf "$HOME/fast-bin/pkg-config" "$HOME/fast-bin/pkgconf"
+            fi
+
+            tmp_ipsw=$(mktemp -d)
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" \
+              | tar -xz -C "$tmp_ipsw"
+            ipsw_bin=$(find "$tmp_ipsw" -name ipsw -type f | head -n 1)
+            install -m 0755 "$ipsw_bin" "$HOME/fast-bin/ipsw"
+            rm -rf "$tmp_ipsw"
+
+            tmp_mtools=$(mktemp -d)
+            curl -fsSL "https://ftpmirror.gnu.org/gnu/mtools/mtools-4.0.48.tar.gz" \
+              | tar -xz -C "$tmp_mtools"
+            (
+              cd "$tmp_mtools"/mtools-*
+              ./configure --prefix="$HOME/mtools" --without-x --disable-floppyd
+              make -j"$(sysctl -n hw.ncpu)"
+              make install
+            )
+            ln -sf "$HOME/mtools/bin/mformat" "$HOME/fast-bin/mformat"
+            ln -sf "$HOME/mtools/bin/mcopy" "$HOME/fast-bin/mcopy"
+            rm -rf "$tmp_mtools"
+
+            if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --default-toolchain none --no-modify-path
+            fi
+
+            if [ ! -f /usr/local/opt/openssl@3/include/openssl/evp.h ]; then
+              "$MAMBA" create -y -p "$HOME/mamba-openssl3" -c conda-forge "openssl=3.*"
+              ln -sfn "$HOME/mamba-openssl3" /usr/local/opt/openssl@3 2>/dev/null \
+                || sudo ln -sfn "$HOME/mamba-openssl3" /usr/local/opt/openssl@3
+            fi
+
+            echo "$HOME/fast-bin" >> "$GITHUB_PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$HOME/fast-bin:$PATH"
+          else
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            {
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+          fi
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: platform seed
+        id: seed-key
+        env:
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          python3 - "$SEED" <<'PY'
+          import hashlib, os, sys
+          seed = sys.argv[1].lower()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('seed=' + seed + '\n')
+              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+          PY
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-macos-16k
+
+      - name: verify preserved Data seed
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          if [ ! -f "$WORK_DIR/runtime/data.dbr" ]; then
+            echo "Preserved Data seed not found in cache; refusing to generate a mismatched seed for OTA!" >&2
+            exit 1
+          fi
+          ls -lh "$WORK_DIR/runtime/data.dbr"
+
+      - name: build macOS package (with ShengUfs SHENGESP block device)
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RAM_TARGET: ${{ inputs.ram }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+          fi
+          scripts/package.sh \
+            --os macos \
+            --page-size 16k \
+            --ram "$RAM_TARGET" \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng
+
+      - name: build OTA tarball and manifest.json
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+          OTA_VER: ${{ steps.refs.outputs.ota_version }}
+          COMMIT_SHA: ${{ steps.refs.outputs.commit_sha }}
+          CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          mkdir -p ota-dist
+          python3 device/scripts/sheng-ota/build_ota_package.py \
+            --payload-img "$WORK_DIR/payload/payload.img" \
+            --version "$OTA_VER" \
+            --commit "$COMMIT_SHA" \
+            --os-profile "${{ steps.refs.outputs.os_dir }}" \
+            --changelog "$CHANGELOG" \
+            --repo "${{ github.repository }}" \
+            --out-dir ota-dist
+          tar -czf ota-dist/sheng-ota-cli.tar.gz -C device/scripts/sheng-ota bin launchd install-on-mac.sh
+
+      - name: build ShengStatus.app (arm64 macOS menu bar app)
+        run: |
+          if [ -x device/apps/ShengStatus/build-app.sh ] || [ -f device/apps/ShengStatus/build-app.sh ]; then
+            chmod +x device/apps/ShengStatus/build-app.sh device/apps/ShengStatus/install-app.sh
+            (cd device/apps/ShengStatus && ./build-app.sh)
+            ditto -c -k --sequesterRsrc --keepParent device/apps/ShengStatus/dist/ShengStatus.app ota-dist/ShengStatus.app.zip
+          fi
+          ls -lh ota-dist/
+
+      - name: upload OTA & images artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-ota-${{ steps.refs.outputs.ota_version }}
+          retention-days: 7
+          path: |
+            ota-dist/*
+            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
+            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
+            ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
+            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+
+      - name: publish GitHub Release
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_VER: ${{ steps.refs.outputs.ota_version }}
+          COMMIT_SHA: ${{ steps.refs.outputs.commit_sha }}
+          CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          TAG="ota-${OTA_VER}"
+          NOTES="${CHANGELOG:-UniXNU-sheng OTA release ${OTA_VER} (${COMMIT_SHA})}"
+          gh release create "$TAG" ota-dist/* \
+            --title "Sheng macOS OTA ${OTA_VER}" \
+            --notes "$NOTES" \
+            --latest

@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Switch boot target on Xiaomi Pad 6S Pro (sheng) dual-boot UEFI without holding volume keys.
+
+Examples:
+  sudo sheng-boot-switch next hyperos --reboot
+  sudo sheng-boot-switch next menu --reboot
+  sudo sheng-boot-switch next prev --reboot
+  sudo sheng-boot-switch next fastboot --reboot
+  sudo sheng-boot-switch default macos
+  sudo sheng-boot-switch status --json
+"""
+import argparse
+import importlib.util
+import json
+import pathlib
+import subprocess
+import sys
+
+_LIB_PATH = pathlib.Path(__file__).resolve().parent / "sheng-esp-lib.py"
+_SPEC = importlib.util.spec_from_file_location("sheng_esp_lib", str(_LIB_PATH))
+lib = importlib.util.module_from_spec(_SPEC)
+assert _SPEC and _SPEC.loader
+_SPEC.loader.exec_module(lib)
+
+VALID_NEXT = {"default", "macos", "hyperos", "android", "prev", "menu", "fastboot"}
+VALID_DEFAULT = {"macos": "macOS", "hyperos": "HyperOS", "android": "HyperOS"}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Control SharkyWoA-UEFI-sheng next/default boot target")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_next = sub.add_parser("next", help="Set one-shot next boot target")
+    p_next.add_argument("target", choices=sorted(VALID_NEXT))
+    p_next.add_argument("--reboot", action="store_true", help="Reboot immediately after writing boot target")
+
+    p_def = sub.add_parser("default", help="Set persistent default OS in sharky-boot.cfg")
+    p_def.add_argument("target", choices=sorted(VALID_DEFAULT.keys()))
+
+    p_st = sub.add_parser("status", help="Show current boot.state next target and default OS")
+    p_st.add_argument("--json", action="store_true")
+
+    args = ap.parse_args()
+    try:
+        if args.cmd == "next":
+            target = "hyperos" if args.target == "android" else args.target
+            with lib.mount_esp(readonly=False) as esp:
+                st = lib.read_boot_state(esp)
+                st["next"] = target
+                lib.write_boot_state(esp, st)
+            print(f"已设置下次一次性启动目标为: {target}")
+            if args.reboot:
+                subprocess.run(["reboot"], check=False)
+            return 0
+
+        if args.cmd == "default":
+            canonical = VALID_DEFAULT[args.target]
+            with lib.mount_esp(readonly=False) as esp:
+                lib.update_sharky_boot_cfg_key(esp, "default", canonical)
+            print(f"已将默认启动系统设置为: {canonical}")
+            return 0
+
+        if args.cmd == "status":
+            with lib.mount_esp(readonly=True) as esp:
+                st = lib.read_boot_state(esp)
+                cfg_path = esp / "sharky-boot.cfg"
+                default_os = "macOS"
+                if cfg_path.is_file():
+                    for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.strip().lower().startswith("default="):
+                            default_os = line.split("=", 1)[1].strip()
+                            break
+            out = {"next": st["next"], "default": default_os, "slot": st["slot"], "state": st["state"]}
+            if args.json:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                print(f"默认系统: {out['default']}")
+                print(f"下次启动: {out['next']}")
+                print(f"OTA 状态: {out['state']} (slot={out['slot']})")
+            return 0
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

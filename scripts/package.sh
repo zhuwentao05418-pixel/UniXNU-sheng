@@ -266,12 +266,38 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-# This fork's macOS Actions build targets a separate GPT entry named macos.
-# Never fall back to Android userdata. This does not create or flash partitions.
+# This fork's macOS Actions build targets a separate GPT entry named macos
+# and exposes a bounded RW block device for the dedicated shengesp partition
+# (for in-macOS OTA updates). Never fall back to Android userdata.
 if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$OS_ARG" = macos-27 ]; then
   ufs="$DEVICE/drivers/ShengUfs"
+  esp_patch="$DEVICE/patches/0001-shengufs-esp-block.patch"
   scratch=$(mktemp -d)
-  python3 - "$ufs" "$scratch" <<'PY'
+  if [ -f "$esp_patch" ]; then
+    if ! grep -q "NativeUfsEspBlock" "$ufs/NativeUfs.cpp"; then
+      python3 - "$ufs/RootLayout.h" <<'PY'
+import hashlib, sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_bytes()
+if hashlib.sha256(raw).hexdigest() != 'a188e7886917d5b8e02f6e7dbab648f5b6ca798584557f1216f5abfcdde67ea9':
+    raise SystemExit('Review changed ShengUfs layout before applying 0001-shengufs-esp-block.patch')
+PY
+      git -C "$ufs" apply --check "$esp_patch"
+      git -C "$ufs" apply "$esp_patch"
+    fi
+    if [ -d /usr/local/opt/openssl@3 ]; then
+      ssl=/usr/local/opt/openssl@3
+    else
+      ssl=$(brew --prefix openssl@3)
+    fi
+    clang++ -std=c++17 -I"$ufs/tests" -I"$ssl/include" "$ufs/tests/RootLayout.cpp" -L"$ssl/lib" -lcrypto -o "$scratch/check-layout"
+    "$scratch/check-layout"
+    if [ -f "$DEVICE/scripts/sheng-ota/tests/test_esp_window_host.py" ]; then
+      python3 "$DEVICE/scripts/sheng-ota/tests/test_esp_window_host.py" --ufs-dir "$ufs"
+    fi
+    echo "Validated macos GPT selection + bounded shengesp RW window; Android userdata excluded"
+  else
+    python3 - "$ufs" "$scratch" <<'PY'
 import hashlib, sys
 from pathlib import Path
 ufs, tmp = map(Path, sys.argv[1:])
@@ -293,10 +319,15 @@ test = replace_one(test, '  expect([]{},true,0);', '''  expect([]{},true,0);
   expect([]{entries[56+2*5]='X';},false,0);''')
 (tmp / 'test.cpp').write_text(test)
 PY
-  ssl=$(brew --prefix openssl@3)
-  clang++ -std=c++17 -I"$ufs/tests" -I"$ssl/include" "$scratch/test.cpp" -L"$ssl/lib" -lcrypto -o "$scratch/check-layout"
-  "$scratch/check-layout"
-  echo "Validated macos GPT selection; Android userdata excluded"
+    if [ -d /usr/local/opt/openssl@3 ]; then
+      ssl=/usr/local/opt/openssl@3
+    else
+      ssl=$(brew --prefix openssl@3)
+    fi
+    clang++ -std=c++17 -I"$ufs/tests" -I"$ssl/include" "$scratch/test.cpp" -L"$ssl/lib" -lcrypto -o "$scratch/check-layout"
+    "$scratch/check-layout"
+    echo "Validated macos GPT selection; Android userdata excluded"
+  fi
 fi
 
 # Prepare Ath12kWifi upstream Linux driver sources when Wi-Fi is enabled.

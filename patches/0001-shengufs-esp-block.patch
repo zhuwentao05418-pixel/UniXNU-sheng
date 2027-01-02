@@ -1,0 +1,388 @@
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..de29e77 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -10,7 +10,9 @@ struct RootWindow {
+ };
+ 
+ struct RootLayout {
+-  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
++  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0 (macos root partition)
++  uint64_t espFirst, espLast;             // 4096-byte LBAs on LUN 0 (shengesp FAT32 partition)
++  bool     espFound;
+   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
+   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
+   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
+@@ -105,8 +107,13 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++#ifndef SHENG_ROOT_PARTITION_NAME
++#define SHENG_ROOT_PARTITION_NAME "macos"
++#endif
++  static const char wanted[] = SHENG_ROOT_PARTITION_NAME;
++  static const char espWanted[] = "shengesp";
+   bool found = false;
++  bool espFound = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+     if (!rootEntryUsed (entry)) continue;
+@@ -131,16 +138,37 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+     if (match) {
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate macos root partition";
+         return false;
+       }
+-      layout->userdataFirst = le64 (entry + 32);
+-      layout->userdataLast = le64 (entry + 40);
++      layout->userdataFirst = entryFirst;
++      layout->userdataLast = entryLast;
+       found = true;
++      continue;
++    }
++    bool espMatch = true;
++    for (unsigned c = 0; c < sizeof (espWanted); c++) {
++      if (entry[56 + 2 * c] != static_cast<uint8_t> (espWanted[c]) || entry[57 + 2 * c] != 0) {
++        espMatch = false;
++        break;
++      }
++    }
++    if (espMatch) {
++      if (espFound) {
++        *why = "duplicate shengesp partition";
++        return false;
++      }
++      const uint64_t espBlocks = entryLast - entryFirst + 1;
++      if (espBlocks >= 1024 && espBlocks <= 524288) {
++        layout->espFirst = entryFirst;
++        layout->espLast = entryLast;
++        layout->espFound = true;
++      }
++      espFound = true;
+     }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++    *why = "no macos root partition";
+     return false;
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+diff --git a/RootCommands.h b/RootCommands.h
+index a415899..298ba7e 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -645,17 +645,20 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
+   return result;
+ }
+ 
+-// ---- Persistent store and log windows ------------------------------------------------------------------------------
+-// The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+-// each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
+-// root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
+-static bool gStoreOpen = false, gLogOpen = false;
+-static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
++// ---- Persistent store, log, and bounded ESP windows ----------------------------------------------------------------
++// The only place this driver writes. At most three windows of 4096-byte LBAs on LUN 0:
++//   1. Data store (inside the macos/userdata partition, clear of the root image)
++//   2. Diagnostic log (at the end of the macos/userdata partition)
++//   3. Bounded shengesp FAT32 partition (exact GPT bounds, strictly non-overlapping with store/log/other partitions)
++// Every write is checked against these windows here, so nothing outside them can ever be written.
++static bool gStoreOpen = false, gLogOpen = false, gEspOpen = false;
++static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0, gEspFirst = 0, gEspBlocks = 0;
+ 
+ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+ {
+   if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
++  if (gEspOpen && first < gEspFirst + gEspBlocks && gEspFirst < first + blocks) return false;
+   gLogFirst = first;
+   gLogBlocks = blocks;
+   gLogOpen = true;
+@@ -665,19 +668,32 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+ static bool hostInWindow (uint64_t lba, uint32_t blocks)
+ {
+   if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
+-  return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
++  if (gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst)) return true;
++  return gEspOpen && lba >= gEspFirst && lba - gEspFirst < gEspBlocks && blocks <= gEspBlocks - (lba - gEspFirst);
+ }
+ 
+ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+ {
+   if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
++  if (gEspOpen && first < gEspFirst + gEspBlocks && gEspFirst < first + blocks) return false;
+   gStoreFirst = first;
+   gStoreBlocks = blocks;
+   gStoreOpen = true;
+   return true;
+ }
+ 
++static bool hostEspOpen (uint64_t first, uint64_t blocks)
++{
++  if (gEspOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
++  if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
++  if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
++  gEspFirst = first;
++  gEspBlocks = blocks;
++  gEspOpen = true;
++  return true;
++}
++
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no kernel-stack PRD array or recursion).
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+@@ -718,7 +734,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+ // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
+ static IOReturn hostSyncCache (void)
+ {
+-  if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
++  if (!gHost.ready || (!gStoreOpen && !gLogOpen && !gEspOpen)) return kIOReturnNotReady;
+   bool pooled;
+   const UfsSlot slot = hostSlotTake (&pooled);
+   uint8_t cdb[10] = { 0x35 };
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index f35f6a7..cc1d10f 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -2536,6 +2536,154 @@ public:
+ };
+ OSDefineMetaClassAndStructors (NativeUfsBlock, IOBlockStorageDevice)
+ 
++// Bounded read-write block device for the dedicated "shengesp" FAT32 partition (4096-byte sectors).
++// Opened strictly within the GPT bounds of "shengesp" and enforced by hostEspOpen() in RootCommands.h.
++// Published only after the verified root windows have come online; can be disabled via boot-arg sheng-esp=0.
++struct EspGeometry {
++  bool valid;
++  uint64_t first;
++  uint64_t blocks;
++};
++static EspGeometry gEspGeometry = { false, 0, 0 };
++
++class NativeUfsEspBlock : public IOBlockStorageDevice {
++  OSDeclareDefaultStructors (NativeUfsEspBlock)
++  uint64_t firstLba = 0;
++  uint64_t totalBlocks = 0;
++  uint8_t *bounce = nullptr;
++  IOLock *espLock = nullptr;
++  bool online = false;
++public:
++  bool configure (uint64_t first, uint64_t blocks);
++  bool start (IOService *provider) override;
++  void free () override;
++  IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
++  IOReturn doFormatMedia (UInt64) override { return kIOReturnUnsupported; }
++  UInt32 doGetFormatCapacities (UInt64 *, UInt32) const override { return 0; }
++  char *getVendorString () override { return const_cast<char *> ("UniXNU"); }
++  char *getProductString () override { return const_cast<char *> ("SHENGESP"); }
++  char *getRevisionString () override { return const_cast<char *> ("1.0"); }
++  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 shengesp partition, bounded RW"); }
++  IOReturn reportBlockSize (UInt64 *value) override { *value = 4096; return kIOReturnSuccess; }
++  IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = totalBlocks - 1; return kIOReturnSuccess; }
++  IOReturn reportMediaState (bool *present, bool *changed) override {
++    *present = online; if (changed) *changed = false; return kIOReturnSuccess;
++  }
++  IOReturn reportRemovability (bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn reportWriteProtection (bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn doSynchronizeCache () override { return online ? hostSyncCache () : kIOReturnNotReady; }
++  IOReturn doSynchronize (UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache (); }
++  IOReturn getWriteCacheState (bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
++  IOReturn doAsyncReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
++};
++OSDefineMetaClassAndStructors (NativeUfsEspBlock, IOBlockStorageDevice)
++
++bool NativeUfsEspBlock::configure (uint64_t first, uint64_t blocks)
++{
++  if (!blocks || blocks < 1024 || blocks > 524288 || first > 0xffffffffULL || blocks > 0xffffffffULL - first) {
++    return false;
++  }
++  espLock = IOLockAlloc ();
++  if (!espLock) return false;
++  bounce = static_cast<uint8_t *> (IOMalloc (kDataMax));
++  if (!bounce) return false;
++  if (!hostEspOpen (first, blocks)) return false;
++  firstLba = first;
++  totalBlocks = blocks;
++  return true;
++}
++
++bool NativeUfsEspBlock::start (IOService *provider)
++{
++  if (!bounce || !espLock || !totalBlocks || !IOBlockStorageDevice::start (provider)) {
++    return false;
++  }
++  OSDictionary *protocol = OSDictionary::withCapacity (2);
++  OSString *location = OSString::withCString (kIOPropertyInternalKey);
++  OSString *interconnect = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
++  const bool identified = protocol && location && interconnect &&
++      protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, location) &&
++      protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
++      setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
++  OSSafeReleaseNULL (interconnect);
++  OSSafeReleaseNULL (location);
++  OSSafeReleaseNULL (protocol);
++  if (!identified) return false;
++  OSDictionary *characteristics = OSDictionary::withCapacity (1);
++  OSString *medium = OSString::withCString (kIOPropertyMediumTypeSolidStateKey);
++  if (characteristics && medium && characteristics->setObject (kIOPropertyMediumTypeKey, medium)) {
++    setProperty (kIOPropertyDeviceCharacteristicsKey, characteristics);
++  }
++  OSSafeReleaseNULL (medium);
++  OSSafeReleaseNULL (characteristics);
++  online = true;
++  registerService ();
++  return true;
++}
++
++void NativeUfsEspBlock::free ()
++{
++  online = false;
++  if (bounce) {
++    IOFree (bounce, kDataMax);
++    bounce = nullptr;
++  }
++  if (espLock) {
++    IOLockFree (espLock);
++    espLock = nullptr;
++  }
++  IOBlockStorageDevice::free ();
++}
++
++IOReturn NativeUfsEspBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
++                                              IOStorageAttributes *, IOStorageCompletion *completion)
++{
++  if (!buffer || !completion || !completion->action || !count || block >= totalBlocks ||
++      count > totalBlocks - block || buffer->getLength () < count * 4096ULL) {
++    return kIOReturnBadArgument;
++  }
++  const IODirection dir = buffer->getDirection ();
++  if (dir != kIODirectionIn && dir != kIODirectionOut) {
++    return kIOReturnBadArgument;
++  }
++  if (!online) {
++    return kIOReturnNotReady;
++  }
++  const uint32_t maxChunk = static_cast<uint32_t> (kDataMax / 4096);
++  uint64_t doneBlocks = 0;
++  IOReturn status = kIOReturnSuccess;
++  IOLockLock (espLock);
++  while (doneBlocks < count) {
++    const uint64_t rem = count - doneBlocks;
++    const uint32_t chunk = rem > maxChunk ? maxChunk : static_cast<uint32_t> (rem);
++    const uint64_t byteOff = doneBlocks * 4096ULL;
++    const uint64_t chunkBytes = static_cast<uint64_t> (chunk) * 4096ULL;
++    const uint64_t lba = firstLba + block + doneBlocks;
++    if (dir == kIODirectionIn) {
++      status = hostRead4k (0, lba, chunk, bounce);
++      if (status != kIOReturnSuccess) break;
++      if (buffer->writeBytes (byteOff, bounce, chunkBytes) != chunkBytes) {
++        status = kIOReturnUnderrun;
++        break;
++      }
++    } else {
++      if (buffer->readBytes (byteOff, bounce, chunkBytes) != chunkBytes) {
++        status = kIOReturnUnderrun;
++        break;
++      }
++      // Forced Unit Access (fua=true) keeps ESP metadata/payload updates crash-safe.
++      status = hostWrite4k (0, lba, chunk, bounce, true);
++      if (status != kIOReturnSuccess) break;
++    }
++    doneBlocks += chunk;
++  }
++  IOLockUnlock (espLock);
++  completion->action (completion->target, completion->parameter, status, doneBlocks * 4096ULL);
++  return kIOReturnSuccess;
++}
++
+ #if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+ // The source runtime owns registration and attachment after IOStorageFamily
+ // has loaded. No second IOKit personality starts this service in that mode.
+@@ -3312,6 +3460,29 @@ static void publishThread (void *, wait_result_t)
+     // Start failures have already released their unpublished object; do not
+     // dereference it here. The media-failure object is deliberately retained.
+     rootDiagnosticFailure (reason);
++  } else if (gEspGeometry.valid) {
++    uint32_t espEnable = 1;
++    PE_parse_boot_argn ("sheng-esp", &espEnable, sizeof (espEnable));
++    if (espEnable != 0) {
++      NativeUfsEspBlock *esp = OSTypeAlloc (NativeUfsEspBlock);
++      if (esp) {
++        if (esp->init (static_cast<OSDictionary *> (nullptr)) &&
++            esp->configure (gEspGeometry.first, gEspGeometry.blocks) &&
++            esp->attach (gPendingProvider)) {
++          if (esp->start (gPendingProvider)) {
++            IOLog ("NativeUfs: published bounded shengesp RW block device (lba=0x%llx blocks=0x%llx)\n",
++                   gEspGeometry.first, gEspGeometry.blocks);
++          } else {
++            esp->detach (gPendingProvider);
++            esp->release ();
++            IOLog ("NativeUfs: shengesp start failed (non-fatal)\n");
++          }
++        } else {
++          esp->release ();
++          IOLog ("NativeUfs: shengesp configure/attach failed (non-fatal)\n");
++        }
++      }
++    }
+   }
+   gPendingProvider->release ();  // Balanced with successful thread dispatch.
+ }
+@@ -3539,6 +3710,11 @@ bool NativeUfs::startRoot (IOService *provider)
+   }
+   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
+                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
++  if (layout->espFound && layout->espLast >= layout->espFirst) {
++    gEspGeometry = { true, layout->espFirst, layout->espLast - layout->espFirst + 1 };
++  } else {
++    gEspGeometry = { false, 0, 0 };
++  }
+   gRootObjects = layout->objects;
+   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
+   gRootObjectBase = layout->userdataFirst * 4096ULL;
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89d..28bbd30 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -39,7 +39,7 @@ static void fixture() {
+   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
+   put64(header+72,2);put32(header+80,32);put32(header+84,128);
+   entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
+-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
++  for(unsigned i=0;i<5;++i)entries[56+2*i]="macos"[i];
+   memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
+   for(unsigned i=0;i<2;++i) {
+     uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
+@@ -105,6 +105,27 @@ int main(int argc,char **argv) {
+   expect([&]{put32(manifest+8,2);put32(manifest+12,3);object(2,"OS",40960,4096);},true,5);        // name taken
+   expect([&]{put32(manifest+8,2);put32(manifest+12,9);},true,2);
+   expect([&]{put32(manifest+8,2);put32(manifest+12,3);object(2,"OS.vroot",40960,4096);put32(manifest+24+256+48,512);},true,7);
++  // Reject Android userdata and prefix-colliding macosX partitions
++  expect([]{memset(entries+56,0,72);for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];},false,0);
++  expect([]{memset(entries+56,0,72);for(unsigned i=0;i<6;++i)entries[56+2*i]="macosX"[i];},false,0);
++  // Bounded shengesp discovery and duplicate rejection
++  {
++    fixture();
++    put64(header+32,20000);put64(header+48,19990);
++    put64(entries+32,8);put64(entries+40,506);
++    uint8_t *e1=entries+128;e1[0]=2;e1[16]=3;put64(e1+32,600);put64(e1+40,600+2048-1);
++    for(unsigned i=0;i<8;++i)e1[56+2*i]="shengesp"[i];
++    checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.espFound && layout.espFirst==600 && layout.espLast==2647);
++  }
++  expect([]{
++    put64(header+32,20000);put64(header+48,19990);
++    uint8_t *e1=entries+128;e1[0]=2;e1[16]=3;put64(e1+32,600);put64(e1+40,2647);
++    for(unsigned i=0;i<8;++i)e1[56+2*i]="shengesp"[i];
++    uint8_t *e2=entries+256;e2[0]=3;e2[16]=4;put64(e2+32,3000);put64(e2+40,5047);
++    for(unsigned i=0;i<8;++i)e2[56+2*i]="shengesp"[i];
++  },false,0);
+   // Bounded mutation pass checks parser memory safety, not semantic correctness.
+   for(unsigned i=0;i<2048;++i) {
+     fixture(); unsigned at=(i*313)%4064;manifest[at]^=uint8_t(1+(i%255));checksums();

@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""UniXNU-sheng OTA updater for Xiaomi Pad 6S Pro (sheng).
+
+Subcommands:
+  sheng-update status   [--json]
+  sheng-update check    [--json] [--manifest-url URL]
+  sheng-update apply    [--version TAG] [--manifest-file PATH] [--archive-file PATH]
+                        [--force-vroot] [--force-unconfirmed] [--reboot] [--json-progress]
+  sheng-update rollback [--reboot]
+  sheng-update confirm
+"""
+import argparse
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+from typing import Dict, Optional, Tuple
+
+
+# Load sibling sheng-esp-lib.py
+_LIB_PATH = pathlib.Path(__file__).resolve().parent / "sheng-esp-lib.py"
+_SPEC = importlib.util.spec_from_file_location("sheng_esp_lib", str(_LIB_PATH))
+lib = importlib.util.module_from_spec(_SPEC)
+assert _SPEC and _SPEC.loader
+_SPEC.loader.exec_module(lib)
+
+STAGE_DIR = lib.DB_DIR / "staging"
+DOWNLOAD_DIR = lib.DB_DIR / "downloads"
+
+
+def emit_progress(step: str, percent: int, message: str, json_mode: bool = False) -> None:
+    if json_mode:
+        print(json.dumps({"step": step, "percent": percent, "message": message}, ensure_ascii=False), flush=True)
+    else:
+        print(f"[{percent:3d}%] {message}", flush=True)
+
+
+def _apply_mirror(url: str, mirror_prefix: str) -> str:
+    mp = (mirror_prefix or "").strip()
+    if mp and url.startswith("https://github.com/"):
+        return mp.rstrip("/") + "/" + url
+    return url
+
+
+def _http_get_json(url: str, token: str = "") -> Dict:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "sheng-update/1.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_latest_manifest(cfg: Dict, version: str = "", manifest_url: str = "") -> Dict:
+    token = cfg.get("github_token", "").strip()
+    repo = cfg.get("github_repo", "zhuwentao05418-pixel/UniXNU-sheng").strip()
+    mirror = cfg.get("mirror_prefix", "").strip()
+
+    if manifest_url:
+        return _http_get_json(_apply_mirror(manifest_url, mirror), token)
+
+    if version:
+        tag = version if version.startswith("ota-") else f"ota-{version}"
+        rel_api = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    else:
+        rel_api = f"https://api.github.com/repos/{repo}/releases/latest"
+
+    rel = _http_get_json(rel_api, token)
+    for asset in rel.get("assets", []):
+        if asset.get("name") == "manifest.json":
+            dl_url = asset["browser_download_url"]
+            return _http_get_json(_apply_mirror(dl_url, mirror), token)
+    raise RuntimeError(f"Release {rel.get('tag_name')} 中未找到 manifest.json 资产")
+
+
+def download_resumable(url: str, dst: pathlib.Path, token: str = "", mirror: str = "") -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    final_url = _apply_mirror(url, mirror)
+    curl = shutil.which("curl")
+    if curl:
+        cmd = [curl, "-fL", "-C", "-", "--retry", "3", "--connect-timeout", "15", "-o", str(dst)]
+        if token:
+            cmd += ["-H", f"Authorization: Bearer {token}"]
+        cmd.append(final_url)
+        subprocess.run(cmd, check=True)
+        return
+
+    # Pure Python fallback if curl is absent
+    headers = {"User-Agent": "sheng-update/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(final_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=120) as resp, dst.open("wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
+def get_local_esp_status() -> Dict:
+    with lib.mount_esp(readonly=True) as esp:
+        st = lib.read_boot_state(esp)
+        vroot_path = esp / "EFI" / "UniXNU" / "Payloads" / "kernel.macho.vroot"
+        local_vroot = lib.sha256_file(vroot_path) if vroot_path.is_file() else ""
+        has_prev = (esp / "EFI" / "UniXNU" / "unixnu.prev.toml").is_file() and (
+            esp / "EFI" / "UniXNU" / "Payloads.prev" / "kernel.macho"
+        ).is_file()
+        usage = shutil.disk_usage(str(esp))
+        rollback_notice = None
+        if lib.ROLLBACK_NOTICE_PATH.is_file():
+            try:
+                rollback_notice = json.loads(lib.ROLLBACK_NOTICE_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                rollback_notice = None
+        return {
+            "state": st["state"],
+            "tries": int(st["tries"]) if st["tries"].isdigit() else 0,
+            "slot": st["slot"],
+            "next": st["next"],
+            "active_ver": st["active_ver"] or "initial",
+            "prev_ver": st["prev_ver"],
+            "has_prev_slot": has_prev,
+            "local_vroot_sha256": local_vroot,
+            "esp_total_bytes": usage.total,
+            "esp_free_bytes": usage.free,
+            "rollback_notice": rollback_notice,
+        }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    info = get_local_esp_status()
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(f"当前状态:     {info['state']} (slot={info['slot']}, tries={info['tries']})")
+        print(f"活跃版本:     {info['active_ver']}")
+        print(f"回退槽位:     {'可用 (' + (info['prev_ver'] or 'unknown') + ')' if info['has_prev_slot'] else '无'}")
+        print(f"下次启动覆盖: {info['next']}")
+        print(f"ESP 可用空间: {info['esp_free_bytes'] // (1024 * 1024)} MiB / {info['esp_total_bytes'] // (1024 * 1024)} MiB")
+        print(f"本地 vroot:   {info['local_vroot_sha256'][:16]}...")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    cfg = lib.load_device_config()
+    local = get_local_esp_status()
+    manifest = fetch_latest_manifest(cfg, manifest_url=args.manifest_url or "")
+
+    remote_ver = manifest["version"]
+    remote_vroot = manifest["vroot_sha256"]
+    vroot_compatible = (not local["local_vroot_sha256"]) or (local["local_vroot_sha256"] == remote_vroot)
+    update_available = remote_ver != local["active_ver"]
+
+    result = {
+        "local_version": local["active_ver"],
+        "remote_version": remote_ver,
+        "update_available": update_available,
+        "vroot_compatible": vroot_compatible,
+        "local_vroot_sha256": local["local_vroot_sha256"],
+        "remote_vroot_sha256": remote_vroot,
+        "os_profile": manifest.get("os_profile", ""),
+        "published_at": manifest.get("published_at", ""),
+        "changelog": manifest.get("changelog", ""),
+        "archive_size": manifest.get("archive", {}).get("size", 0),
+        "state": local["state"],
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"当前版本: {result['local_version']}")
+        print(f"最新版本: {result['remote_version']} ({result['published_at']})")
+        print(f"是否有更新: {'是' if update_available else '已是最新'}")
+        print(f"vroot 兼容性: {'兼容 (支持 ESP 原地热更新)' if vroot_compatible else '不兼容 (底包系统卷变更，需离线升级)'}")
+        if result["changelog"]:
+            print(f"更新说明: {result['changelog']}")
+    return 0
+
+
+def _verify_stage_files(stage_dir: pathlib.Path, files_meta: Dict, exclude_adt_hash: bool = False) -> None:
+    for rel, meta in files_meta.items():
+        if exclude_adt_hash and rel == "Payloads/kernel.macho.adt":
+            continue
+        p = stage_dir / rel
+        if not p.is_file():
+            raise RuntimeError(f"缺少文件: {rel}")
+        actual = lib.sha256_file(p)
+        if actual != meta["sha256"]:
+            raise RuntimeError(f"SHA-256 校验失败: {rel} (got {actual}, want {meta['sha256']})")
+
+
+def _safe_extract_tar(archive_path: pathlib.Path, dst: pathlib.Path) -> None:
+    with tarfile.open(archive_path, "r:*") as tf:
+        for member in tf.getmembers():
+            target = (dst / member.name).resolve()
+            if not str(target).startswith(str(dst.resolve())):
+                raise RuntimeError(f"拒绝不安全的归档路径: {member.name}")
+        tf.extractall(dst)
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    jm = args.json_progress
+    cfg = lib.load_device_config()
+    emit_progress("init", 5, "检查本机 OTA 状态与配置...", jm)
+
+    local = get_local_esp_status()
+    if local["state"] == "pending" and not args.force_unconfirmed:
+        raise RuntimeError(
+            "当前系统仍处于 pending 未确认状态，为避免覆盖唯一的稳定回退槽位，已中止更新。"
+            "请先确认当前系统正常（或运行 sheng-update confirm），或加 --force-unconfirmed。"
+        )
+    if local["slot"] == "prev" and not args.force_unconfirmed:
+        raise RuntimeError(
+            "当前正运行在回退槽位 (Payloads.prev)。请先恢复或使用 --force-unconfirmed 明确覆盖。"
+        )
+
+    # 1. Obtain manifest
+    if args.manifest_file:
+        manifest = json.loads(pathlib.Path(args.manifest_file).read_text(encoding="utf-8"))
+    else:
+        emit_progress("manifest", 10, "从 GitHub 获取最新更新清单...", jm)
+        manifest = fetch_latest_manifest(cfg, version=args.version or "")
+
+    remote_ver = manifest["version"]
+    remote_vroot = manifest["vroot_sha256"]
+
+    # 2. vroot safety gate BEFORE downloading huge payload or touching ESP
+    if local["local_vroot_sha256"] and local["local_vroot_sha256"] != remote_vroot and not args.force_vroot:
+        raise RuntimeError(
+            f"安全拦截：新版本 vroot_sha256 ({remote_vroot[:16]}...) 与本机 ({local['local_vroot_sha256'][:16]}...) 不一致！\n"
+            "这表示本次更新改动了只读的 SHNGROOT 系统卷（OS/SystemOS/App 或苹果 IPSW 底包），"
+            "不能仅通过 ESP 覆盖升级，否则开机将报 SourceStorage.cpp 错误。请走离线更新模式。"
+        )
+
+    # 3. Download or locate archive
+    arc_info = manifest["archive"]
+    if args.archive_file:
+        arc_path = pathlib.Path(args.archive_file).resolve()
+    else:
+        arc_path = DOWNLOAD_DIR / arc_info["filename"]
+        emit_progress("download", 20, f"下载更新包 {arc_info['filename']} (支持断点续传)...", jm)
+        download_resumable(
+            arc_info["url"],
+            arc_path,
+            token=cfg.get("github_token", ""),
+            mirror=cfg.get("mirror_prefix", ""),
+        )
+
+    emit_progress("verify_archive", 45, "校验更新包完整性 (SHA-256)...", jm)
+    actual_arc_sha = lib.sha256_file(arc_path)
+    if actual_arc_sha != arc_info["sha256"]:
+        raise RuntimeError(f"更新包 SHA-256 不匹配: got {actual_arc_sha}, want {arc_info['sha256']}")
+
+    # 4. Extract & verify in local APFS staging directory (zero ESP writes yet)
+    if STAGE_DIR.exists():
+        shutil.rmtree(STAGE_DIR)
+    STAGE_DIR.mkdir(parents=True, exist_ok=True)
+    emit_progress("extract", 55, "解压更新包到本机暂存区并校验全部文件...", jm)
+    _safe_extract_tar(arc_path, STAGE_DIR)
+    _verify_stage_files(STAGE_DIR, manifest["files"], exclude_adt_hash=False)
+
+    # 5. Replay private device patches (unique-chip-id + optional display strip)
+    adt_stage = STAGE_DIR / "Payloads" / "kernel.macho.adt"
+    uid_hex = cfg.get("unique_chip_id", "").strip()
+    strip_disp = bool(cfg.get("strip_erhai_display_keys", False))
+    if uid_hex or strip_disp:
+        emit_progress("patch_adt", 65, "自动重放本机私有设备补丁 (unique-chip-id / 显示配置)...", jm)
+        rep = lib.patch_adt_file(adt_stage, unique_chip_id_hex=uid_hex, strip_erhai_display_keys=strip_disp)
+        emit_progress("patch_adt_done", 68, f"ADT 补丁校验通过: {rep}", jm)
+
+    # Record expected post-patch hashes for read-back verification after writing to FAT32 ESP
+    expected_hashes: Dict[str, str] = {}
+    for rel in manifest["files"]:
+        expected_hashes[rel] = lib.sha256_file(STAGE_DIR / rel)
+
+    # 6. Crash-safe 2-slot rotation on 512 MiB FAT32 shengesp
+    emit_progress("mount_esp", 72, "挂载 shengesp 并执行双槽位安全写入...", jm)
+    with lib.mount_esp(readonly=False) as esp:
+        unixnu = esp / "EFI" / "UniXNU"
+        active_dir = unixnu / "Payloads"
+        prev_dir = unixnu / "Payloads.prev"
+        new_dir = unixnu / "Payloads.new"
+        active_toml = unixnu / "unixnu.toml"
+        prev_toml = unixnu / "unixnu.prev.toml"
+
+        # Clean any stale Payloads.new from an interrupted previous attempt
+        if new_dir.exists():
+            shutil.rmtree(new_dir)
+
+        # Remove obsolete Payloads.prev (2 versions old) so 512 MiB ESP has ~326 MiB free while keeping active Payloads untouched!
+        if prev_dir.exists():
+            shutil.rmtree(prev_dir)
+        if prev_toml.exists():
+            prev_toml.unlink()
+
+        usage = shutil.disk_usage(str(esp))
+        needed = manifest.get("total_uncompressed_bytes", 200 * 1024 * 1024) + 16 * 1024 * 1024
+        if usage.free < needed:
+            raise RuntimeError(
+                f"shengesp 可用空间不足：可用 {usage.free // (1024*1024)} MiB，至少需要 {needed // (1024*1024)} MiB"
+            )
+
+        emit_progress("write_esp", 78, "写入新版载荷到 Payloads.new/...", jm)
+        shutil.copytree(STAGE_DIR / "Payloads", new_dir)
+
+        emit_progress("verify_esp", 88, "全量回读校验 Payloads.new/ (SHA-256)...", jm)
+        for rel, want_sha in expected_hashes.items():
+            if not rel.startswith("Payloads/"):
+                continue
+            fname = rel.split("/", 1)[1]
+            got_sha = lib.sha256_file(new_dir / fname)
+            if got_sha != want_sha:
+                shutil.rmtree(new_dir, ignore_errors=True)
+                raise RuntimeError(f"ESP 回读校验失败: Payloads.new/{fname}")
+
+        emit_progress("swap", 94, "原子轮换槽位并写入开机回滚守卫 (tries=2)...", jm)
+        old_toml_text = active_toml.read_text(encoding="utf-8") if active_toml.is_file() else ""
+        if active_dir.is_dir():
+            os.replace(active_dir, prev_dir)
+            if old_toml_text:
+                prev_toml.write_text(lib.make_prev_unixnu_toml(old_toml_text), encoding="utf-8")
+
+        os.replace(new_dir, active_dir)
+        shutil.copy2(STAGE_DIR / "unixnu.toml", active_toml)
+
+        # Write boot.state -> state=pending, tries=2 (UEFI auto-rolls back after 2 failed boots!)
+        new_state = {
+            "state": "pending",
+            "tries": "2",
+            "slot": "active",
+            "next": "default",
+            "active_ver": remote_ver,
+            "prev_ver": local["active_ver"],
+        }
+        lib.write_boot_state(esp, new_state)
+
+    # Cleanup staging & clear any stale rollback banner
+    shutil.rmtree(STAGE_DIR, ignore_errors=True)
+    if lib.ROLLBACK_NOTICE_PATH.is_file():
+        lib.ROLLBACK_NOTICE_PATH.unlink()
+
+    emit_progress(
+        "done",
+        100,
+        f"升级已就绪 ({local['active_ver']} -> {remote_ver})！已开启 2 次失败自动回滚保护，重启后生效。",
+        jm,
+    )
+    if args.reboot:
+        subprocess.run(["reboot"], check=False)
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    with lib.mount_esp(readonly=False) as esp:
+        unixnu = esp / "EFI" / "UniXNU"
+        if not (unixnu / "unixnu.prev.toml").is_file() or not (unixnu / "Payloads.prev" / "kernel.macho").is_file():
+            raise RuntimeError("未找到可用的回退备份槽位 (Payloads.prev)")
+        st = lib.read_boot_state(esp)
+        st["state"] = "confirmed"
+        st["tries"] = "0"
+        st["slot"] = "prev"
+        st["next"] = "prev"
+        lib.write_boot_state(esp, st)
+    print(f"已切换到上一稳定版本 ({st.get('prev_ver') or 'Payloads.prev'})，重启后生效。")
+    if args.reboot:
+        subprocess.run(["reboot"], check=False)
+    return 0
+
+
+def cmd_confirm(_args: argparse.Namespace) -> int:
+    with lib.mount_esp(readonly=False) as esp:
+        st = lib.read_boot_state(esp)
+        st["state"] = "confirmed"
+        st["tries"] = "0"
+        lib.write_boot_state(esp, st)
+    if lib.ROLLBACK_NOTICE_PATH.is_file():
+        lib.ROLLBACK_NOTICE_PATH.unlink()
+    print(f"已手动确认当前版本 ({st.get('active_ver') or 'current'}) 为稳定状态。")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="UniXNU-sheng OTA updater")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Show local OTA and ESP status")
+    p_st.add_argument("--json", action="store_true")
+
+    p_ck = sub.add_parser("check", help="Check latest GitHub Release manifest")
+    p_ck.add_argument("--json", action="store_true")
+    p_ck.add_argument("--manifest-url", default="")
+
+    p_ap = sub.add_parser("apply", help="Download, verify, patch, and stage update to shengesp")
+    p_ap.add_argument("--version", default="")
+    p_ap.add_argument("--manifest-file", default="")
+    p_ap.add_argument("--archive-file", default="")
+    p_ap.add_argument("--force-vroot", action="store_true")
+    p_ap.add_argument("--force-unconfirmed", action="store_true")
+    p_ap.add_argument("--reboot", action="store_true")
+    p_ap.add_argument("--json-progress", action="store_true")
+
+    p_rb = sub.add_parser("rollback", help="Switch back to previous macOS slot")
+    p_rb.add_argument("--reboot", action="store_true")
+
+    sub.add_parser("confirm", help="Manually confirm current boot as healthy")
+
+    args = ap.parse_args()
+    try:
+        if args.cmd == "status":
+            return cmd_status(args)
+        if args.cmd == "check":
+            return cmd_check(args)
+        if args.cmd == "apply":
+            return cmd_apply(args)
+        if args.cmd == "rollback":
+            return cmd_rollback(args)
+        if args.cmd == "confirm":
+            return cmd_confirm(args)
+        return 2
+    except Exception as exc:
+        if getattr(args, "json_progress", False):
+            print(json.dumps({"step": "error", "percent": -1, "message": str(exc)}, ensure_ascii=False), flush=True)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

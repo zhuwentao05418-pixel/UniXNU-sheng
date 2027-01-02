@@ -54,10 +54,10 @@ on:
         type: string
         default: ""
       runner:
-        description: "GitHub macOS runner image (macos-15 has a larger arm64 pool than macos-26)"
+        description: "GitHub macOS runner image (macos-15-intel uses a separate x86_64 pool when arm64 is saturated)"
         type: choice
-        options: ["macos-15", "macos-26", "macos-14"]
-        default: "macos-15"
+        options: ["macos-15-intel", "macos-15", "macos-26", "macos-14"]
+        default: "macos-15-intel"
 
 permissions:
   contents: read
